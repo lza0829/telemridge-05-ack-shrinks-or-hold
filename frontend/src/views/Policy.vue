@@ -20,6 +20,13 @@
             <option>是</option>
           </select>
         </label>
+        <label
+          >回执深度口径
+          <select v-model="form.ack_depth_mode">
+            <option>立刻释放</option>
+            <option>占位保留</option>
+          </select>
+        </label>
         <button @click="save">保存策略</button>
       </div>
       <p class="msg" :class="{ err }">{{ msg }}</p>
@@ -47,6 +54,7 @@ async function save() {
         hard_water: form.hard_water,
         replay_window_sec: form.replay_window_sec,
         frozen: form.frozen,
+        ack_depth_mode: form.ack_depth_mode,
       })
     );
     msg.value = "策略已保存";

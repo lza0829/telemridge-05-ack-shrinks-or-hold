@@ -21,9 +21,14 @@ class PolicyIn(BaseModel):
     downsample_n: int | None = None
     replay_window_sec: int | None = None
     frozen: str | None = None
+    ack_depth_mode: str | None = None
 
 
 class DeviceIn(BaseModel):
+    device_id: int
+
+
+class CurrentDeviceIn(BaseModel):
     device_id: int
 
 
@@ -41,13 +46,56 @@ class AckIn(BaseModel):
     device_id: int
     seq: int
     cloud_ref: str = "云回"
+    mode: str | None = None
+
+
+class ReleaseIn(BaseModel):
+    device_id: int
+    seq: int
+
+
+class HalfAckIn(BaseModel):
+    device_id: int = 1
+    seq: int
+    cloud_ref: str = "云回"
+    confirm: bool = True
+
+
+def _device_exists(conn, device_id: int) -> None:
+    row = conn.execute("SELECT id FROM devices WHERE id=?", (device_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "无此端")
 
 
 @router.get("/端名册")
 def list_devices():
     with db() as conn:
-        rows = conn.execute("SELECT * FROM devices ORDER BY id").fetchall()
+        rows = conn.execute(
+            "SELECT d.*, "
+            "(SELECT COUNT(*) FROM buffer_rows b WHERE b.device_id=d.id AND b.status IN ('在缓','待补')) AS depth "
+            "FROM devices d ORDER BY d.id"
+        ).fetchall()
         return [row_dict(r) for r in rows]
+
+
+@router.get("/当前端")
+def get_current_device():
+    with db() as conn:
+        pol = telem.get_policy(conn)
+        return {
+            "device_id": int(pol["current_device_id"]),
+            "devices": telem.device_depths(conn),
+        }
+
+
+@router.post("/当前端")
+def set_current_device(body: CurrentDeviceIn):
+    with db() as conn:
+        _device_exists(conn, body.device_id)
+        conn.execute("UPDATE policy SET current_device_id=? WHERE id=1", (body.device_id,))
+        telem.add_event(conn, body.device_id, "切当前端", f"device_id={body.device_id}")
+        telem.refresh_verify(conn)
+        return {"ok": True, "device_id": body.device_id}
 
 
 @router.post("/端名册/在线")
@@ -109,9 +157,7 @@ def list_buffer():
 @router.post("/入缓条")
 def ingest(body: IngestIn):
     with db() as conn:
-        dev = conn.execute("SELECT id FROM devices WHERE id=?", (body.device_id,)).fetchone()
-        if not dev:
-            raise HTTPException(404, "无此端")
+        _device_exists(conn, body.device_id)
         return telem.admit_sample(conn, body.device_id, body.payload)
 
 
@@ -137,13 +183,16 @@ def set_policy(body: PolicyIn):
             if body.replay_window_sec is not None
             else pol["replay_window_sec"],
             "frozen": body.frozen or pol["frozen"],
+            "ack_depth_mode": body.ack_depth_mode or pol["ack_depth_mode"],
         }
         if fields["backpressure"] not in ("丢弃", "拒收", "降采样"):
             raise HTTPException(400, "背压模式无效")
+        if fields["ack_depth_mode"] not in telem.ACK_MODES:
+            raise HTTPException(400, "回执深度口径无效")
         conn.execute(
             """
             UPDATE policy SET buffer_cap=?, soft_water=?, hard_water=?, backpressure=?,
-              downsample_n=?, replay_window_sec=?, frozen=? WHERE id=1
+              downsample_n=?, replay_window_sec=?, frozen=?, ack_depth_mode=? WHERE id=1
             """,
             (
                 fields["buffer_cap"],
@@ -153,6 +202,7 @@ def set_policy(body: PolicyIn):
                 fields["downsample_n"],
                 fields["replay_window_sec"],
                 fields["frozen"],
+                fields["ack_depth_mode"],
             ),
         )
         telem.add_event(conn, None, "改策略", str(fields))
@@ -164,9 +214,15 @@ def set_policy(body: PolicyIn):
 def watermark():
     with db() as conn:
         pol = telem.get_policy(conn)
+        dev = telem.current_device(conn)
         depth = telem.active_depth(conn)
         return {
             "depth": depth,
+            "current_device_id": dev["device_id"],
+            "current_device_name": dev["device_name"],
+            "current_device_depth": dev["depth"],
+            "devices": telem.device_depths(conn),
+            "ack_depth_mode": telem.ack_mode(conn),
             "buffer_cap": pol["buffer_cap"],
             "soft_water": pol["soft_water"],
             "hard_water": pol["hard_water"],
@@ -207,6 +263,7 @@ def replay_push(body: DeviceIn):
             "SELECT * FROM buffer_rows WHERE device_id=? AND status='待补' ORDER BY seq",
             (body.device_id,),
         ).fetchall()
+        depth_before = telem.active_depth(conn)
         sent = 0
         for r in rows:
             conn.execute(
@@ -214,8 +271,18 @@ def replay_push(body: DeviceIn):
                 (r["id"],),
             )
             conn.execute(
-                "INSERT INTO acks(device_id, seq, cloud_ref, at) VALUES (?,?,?,?)",
-                (r["device_id"], r["seq"], f"补传-{r['seq']}", now()),
+                "INSERT INTO acks(device_id, seq, cloud_ref, at, source, mode, depth_before, depth_after) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    r["device_id"],
+                    r["seq"],
+                    f"补传-{r['seq']}",
+                    now(),
+                    "补传",
+                    "批量",
+                    depth_before,
+                    depth_before - sent - 1,
+                ),
             )
             sent += 1
         conn.execute(
@@ -230,7 +297,14 @@ def replay_push(body: DeviceIn):
             conn, body.device_id, "补传", f"sent={sent}|window={pol['replay_window_sec']}"
         )
         telem.refresh_verify(conn)
-        return {"ok": True, "sent": sent}
+        return {
+            "ok": True,
+            "sent": sent,
+            "source": "补传",
+            "mode": "批量",
+            "depth_before": depth_before,
+            "depth_after": telem.active_depth(conn),
+        }
 
 
 @router.get("/回执核")
@@ -246,23 +320,72 @@ def list_acks():
 @router.post("/回执核")
 def post_ack(body: AckIn):
     with db() as conn:
+        try:
+            result = telem.register_ack(
+                conn, body.device_id, body.seq, body.cloud_ref, mode=body.mode, source="在缓"
+            )
+        except telem.AckRejected as e:
+            raise HTTPException(e.status, e.reason)
+        return result
+
+
+@router.post("/回执核/释放")
+def release_held(body: ReleaseIn):
+    with db() as conn:
+        try:
+            return telem.release_held(conn, body.device_id, body.seq)
+        except telem.AckRejected as e:
+            raise HTTPException(e.status, e.reason)
+
+
+@router.get("/回执半")
+def list_half_ack():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT h.*, d.name AS device_name FROM half_ack h "
+            "JOIN devices d ON d.id=h.device_id ORDER BY h.id DESC LIMIT 40"
+        ).fetchall()
+        return [row_dict(r) for r in rows]
+
+
+@router.post("/回执半")
+def half_ack(body: HalfAckIn):
+    """半截回执：先落进行中，再按 finalize 收口。
+
+    confirm=False 时不收口，深度与回执都留在进行中——即「回执半5」态。
+    只有 finalize 后深度才按口径动；中断/未确认不得写已回执。
+    """
+    with db() as conn:
         row = conn.execute(
             "SELECT id FROM buffer_rows WHERE device_id=? AND seq=?",
             (body.device_id, body.seq),
         ).fetchone()
         if not row:
             raise HTTPException(404, "无此缓冲序")
-        conn.execute(
-            "UPDATE buffer_rows SET status='已发' WHERE device_id=? AND seq=?",
-            (body.device_id, body.seq),
-        )
-        conn.execute(
-            "INSERT INTO acks(device_id, seq, cloud_ref, at) VALUES (?,?,?,?)",
+        cur = conn.execute(
+            "INSERT INTO half_ack(device_id, seq, cloud_ref, status, at) "
+            "VALUES (?,?,?, '进行中', ?)",
             (body.device_id, body.seq, body.cloud_ref, now()),
         )
-        telem.add_event(conn, body.device_id, "回执", f"seq={body.seq}")
-        telem.refresh_verify(conn)
-        return {"ok": True}
+        if not body.confirm:
+            telem.add_event(conn, body.device_id, "回执半", f"seq={body.seq}|未确认")
+            return {
+                "ok": True,
+                "half_ack_id": cur.lastrowid,
+                "status": "进行中",
+                "confirmed": False,
+                "depth": telem.active_depth(conn),
+            }
+        try:
+            result = telem.register_ack(
+                conn, body.device_id, body.seq, body.cloud_ref, source="在缓"
+            )
+        except telem.AckRejected as e:
+            raise HTTPException(e.status, e.reason)
+        conn.execute(
+            "UPDATE half_ack SET status='已回执' WHERE id=?", (cur.lastrowid,)
+        )
+        return {"ok": True, "half_ack_id": cur.lastrowid, "confirmed": True, **result}
 
 
 @router.get("/半缓途")
@@ -314,6 +437,7 @@ def half_finish(body: HalfFinishIn):
 @router.post("/急抛钮")
 def force_drop():
     with db() as conn:
+        depth_before = telem.active_depth(conn)
         cur = conn.execute(
             "UPDATE buffer_rows SET status='丢弃' WHERE status IN ('在缓','待补')"
         )
@@ -321,7 +445,14 @@ def force_drop():
         conn.execute("UPDATE disconnects SET pending=0")
         telem.add_event(conn, None, "急抛", f"n={n}")
         telem.refresh_verify(conn)
-        return {"ok": True, "dropped": n}
+        return {
+            "ok": True,
+            "dropped": n,
+            "kind": "急抛",
+            "fake_ack": False,
+            "depth_before": depth_before,
+            "depth_after": telem.active_depth(conn),
+        }
 
 
 @router.get("/对读脊")
@@ -331,9 +462,20 @@ def verify():
         row = conn.execute(
             "SELECT * FROM verify_proj ORDER BY id DESC LIMIT 1"
         ).fetchone()
+        pol = telem.get_policy(conn)
+        dev = telem.current_device(conn)
         water = {
             "depth": telem.active_depth(conn),
-            **row_dict(telem.get_policy(conn)),
+            "current_device_id": dev["device_id"],
+            "current_device_name": dev["device_name"],
+            "current_device_depth": dev["depth"],
+            "devices": telem.device_depths(conn),
+            "ack_depth_mode": telem.ack_mode(conn),
+            "acked": conn.execute("SELECT COUNT(*) AS c FROM acks").fetchone()["c"],
+            "acked_in_buffer": conn.execute(
+                "SELECT COUNT(*) AS c FROM acks WHERE source='在缓'"
+            ).fetchone()["c"],
+            **row_dict(pol),
         }
         return {"projection": row_dict(row), "watermark": water}
 
